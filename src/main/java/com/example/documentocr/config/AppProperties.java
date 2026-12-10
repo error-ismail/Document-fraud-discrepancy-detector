@@ -1,0 +1,19 @@
+package com.example.documentocr.config;
+
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Positive;
+import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.DefaultValue;
+import org.springframework.validation.annotation.Validated;
+
+@Validated
+@ConfigurationProperties(prefix = "app")
+public record AppProperties(
+        @Valid @DefaultValue Pdf pdf,
+        @Valid @DefaultValue Streaming streaming) {
+    public record Pdf(@DefaultValue("150") @Positive int dpi, @DefaultValue("1600") @Positive int maxImageSide,
+            @DefaultValue("10") @Positive int maxPages, @DefaultValue("true") boolean skipBlankPages) {
+    }
+    public record Streaming(@DefaultValue("30") @Positive int timeoutMinutes) {
+    }
+}
