@@ -1,8 +1,12 @@
 package com.example.documentocr.service;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,24 +49,31 @@ public class AnalysisService {
         this.maxConsecutiveFailures = props.model().maxConsecutiveFailures();
         this.timeoutMillis = Duration.ofMinutes(props.streaming().timeoutMinutes()).toMillis();
     }
-    public SseEmitter analyze(byte[] pdf, String prompt) {
-        requirePdf(pdf);
-        int pageCount = pdfRenderer.pageCount(pdf);
-        if (pageCount == 0) {
-            throw new InvalidPdfException("PDF has no pages");
+    public SseEmitter analyze(Path pdf, String prompt) {
+        boolean handedOver = false;
+        try {
+            requirePdf(pdf);
+            int pageCount = pdfRenderer.pageCount(pdf);
+            if (pageCount == 0) {
+                throw new InvalidPdfException("PDF has no pages");
+            }
+            if (pageCount > maxPages) {
+                throw new InvalidPdfException("PDF has %d pages; the maximum allowed is %d".formatted(pageCount, maxPages));
+            }
+            SseEmitter emitter = new SseEmitter(timeoutMillis);
+            executor.execute(() -> run(emitter, pdf, prompt));
+            handedOver = true;
+            return emitter;
+        } finally {
+            if (!handedOver) {
+                deleteQuietly(pdf);
+            }
         }
-        if (pageCount > maxPages) {
-            throw new InvalidPdfException("PDF has %d pages; the maximum allowed is %d".formatted(pageCount, maxPages));
-        }
-        SseEmitter emitter = new SseEmitter(timeoutMillis);
-        executor.execute(() -> run(emitter, pdf, prompt));
-        return emitter;
     }
-    private void run(SseEmitter emitter, byte[] pdf, String prompt) {
+    private void run(SseEmitter emitter, Path pdf, String prompt) {
         MDC.put("requestId", UUID.randomUUID().toString().substring(0, 8));
         long startedAt = System.nanoTime();
         Summary summary = new Summary();
-        // Pages are rendered lazily: one page is rendered, sent to the model and released before the next one is touched.
         try (PdfSession session = pdfRenderer.open(pdf)) {
             summary.pages = session.pageCount();
             for (int index = 0; index < summary.pages; index++) {
@@ -71,15 +82,20 @@ public class AnalysisService {
             send(emitter, "done", summary.toMap(elapsedMs(startedAt)));
             emitter.complete();
             log.info("Completed in {} s: {}", elapsedMs(startedAt) / 1000, summary.toMap(elapsedMs(startedAt)));
-        } catch (ClientDisconnectedException e) {
+        }
+        catch (ClientDisconnectedException e) {
             log.info("Client disconnected, stopped processing");
-        } catch (ApiException e) {
+        }
+        catch (ApiException e) {
             log.warn("Request failed: {}", e.getMessage());
             finishWithError(emitter, e.getMessage(), summary, startedAt);
-        } catch (RuntimeException e) {
+        }
+        catch (RuntimeException e) {
             log.error("Request failed unexpectedly", e);
             finishWithError(emitter, "Unexpected error", summary, startedAt);
-        } finally {
+        }
+        finally {
+            deleteQuietly(pdf);
             MDC.remove("requestId");
         }
     }
@@ -98,19 +114,17 @@ public class AnalysisService {
         send(emitter, "page_start", Map.of("page", number));
         streamPage(emitter, page, prompt, summary);
     }
-    /**
-     * A page that cannot be rendered is reported and skipped. It says nothing about the model,
-     * so it does not count towards the consecutive-failure limit.
-     */
     private RenderedPage renderOrNull(SseEmitter emitter, PdfSession session, int index, Summary summary) {
         int number = index + 1;
         try {
             return session.render(index);
-        } catch (ApiException e) {
+        }
+        catch (ApiException e) {
             log.warn("Page {} could not be rendered: {}", number, e.getMessage());
             summary.failed++;
             send(emitter, "page_error", Map.of("page", number, "error", e.getMessage()));
-        } catch (RuntimeException e) {
+        }
+        catch (RuntimeException e) {
             log.error("Page {} could not be rendered", number, e);
             summary.failed++;
             send(emitter, "page_error", Map.of("page", number, "error", "Page could not be rendered"));
@@ -126,10 +140,11 @@ public class AnalysisService {
             log.info("Page {} done: promptTokens={}, outputTokens={}, {} ms (~{} output tok/s overall), truncated={}, looped={}", page.number(), result.promptTokens(), result.outputTokens(), result.elapsedMs(), tokensPerSecond, result.truncated(), result.looped());
             summary.pageSucceeded(result);
             send(emitter, "page_end", Map.of("page", page.number(), "truncated", result.truncated(), "looped", result.looped()));
-        } catch (ClientDisconnectedException e) {
+        }
+        catch (ClientDisconnectedException e) {
             throw e;
-        } catch (ModelUnavailableException e) {
-            // The model server is down or not answering. Every remaining page would wait for the same timeout, so stop now.
+        }
+        catch (ModelUnavailableException e) {
             log.warn("Page {} failed, model unavailable, aborting: {}", page.number(), e.getMessage());
             summary.failed++;
             words.flush();
@@ -172,14 +187,26 @@ public class AnalysisService {
             throw new ClientDisconnectedException();
         }
     }
-    private static void requirePdf(byte[] data) {
-        if (data.length < PDF_MAGIC.length) {
+    private static void requirePdf(Path file) {
+        byte[] head = new byte[PDF_MAGIC.length];
+        int read;
+        try (InputStream in = Files.newInputStream(file)) {
+            read = in.readNBytes(head, 0, head.length);
+        } catch (IOException e) {
+            throw new InvalidPdfException("Uploaded file could not be read", e);
+        }
+        if (read < PDF_MAGIC.length) {
             throw new InvalidPdfException("File is empty or not a PDF");
         }
-        for (int i = 0; i < PDF_MAGIC.length; i++) {
-            if (data[i] != PDF_MAGIC[i]) {
-                throw new InvalidPdfException("File is not a PDF");
-            }
+        if (!Arrays.equals(head, PDF_MAGIC)) {
+            throw new InvalidPdfException("File is not a PDF");
+        }
+    }
+    private static void deleteQuietly(Path file) {
+        try {
+            Files.deleteIfExists(file);
+        } catch (IOException e) {
+            log.warn("Could not delete temp file {}: {}", file, e.getMessage());
         }
     }
     private static final class Summary {

@@ -3,6 +3,7 @@ package com.example.documentocr.service.pdf;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.file.Path;
 import javax.imageio.ImageIO;
 import com.example.documentocr.config.AppProperties;
 import com.example.documentocr.exception.InvalidPdfException;
@@ -32,9 +33,9 @@ public class PdfBoxRenderer implements PdfRenderer {
         this.cropMargins = props.pdf().cropMargins();
     }
     @Override
-    public PdfSession open(byte[] pdf) {
+    public PdfSession open(Path pdf) {
         try {
-            return new Session(Loader.loadPDF(pdf));
+            return new Session(Loader.loadPDF(pdf.toFile()));
         } catch (IOException e) {
             throw unreadable(e);
         }
@@ -105,6 +106,6 @@ public class PdfBoxRenderer implements PdfRenderer {
     }
     private InvalidPdfException unreadable(IOException e) {
         log.warn("PDF could not be read: {}", e.getMessage());
-        return new InvalidPdfException("PDF is unreadable, corrupted or password-protected", e);
+        return new InvalidPdfException("PDF is unreadable", e);
     }
 }
