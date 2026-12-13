@@ -3,8 +3,10 @@ package com.example.documentocr.exceptionhandler;
 import java.util.stream.Collectors;
 
 import com.example.documentocr.exception.ApiException;
+import com.example.documentocr.exception.ServiceBusyException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
@@ -21,13 +23,19 @@ import org.springframework.web.multipart.support.MissingServletRequestPartExcept
 public class GlobalExceptionHandler {
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
     @ExceptionHandler(ApiException.class)
-    public ProblemDetail handleApiException(ApiException ex) {
-        if (ex.getStatus().is5xxServerError()) {
+    public ResponseEntity<ProblemDetail> handleApiException(ApiException ex) {
+        if (ex instanceof ServiceBusyException) {
+            log.warn("Rejected: {}", ex.getMessage());
+        } else if (ex.getStatus().is5xxServerError()) {
             log.error("Request failed: {}", ex.getMessage(), ex);
         } else {
             log.warn("Bad request: {}", ex.getMessage());
         }
-        return ProblemDetail.forStatusAndDetail(ex.getStatus(), ex.getMessage());
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(ex.getStatus());
+        if (ex instanceof ServiceBusyException) {
+            response.header(HttpHeaders.RETRY_AFTER, "30");
+        }
+        return response.body(ProblemDetail.forStatusAndDetail(ex.getStatus(), ex.getMessage()));
     }
     @ExceptionHandler(BindException.class)
     public ProblemDetail handleValidation(BindException ex) {
