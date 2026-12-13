@@ -6,6 +6,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -20,6 +22,8 @@ import java.util.function.BooleanSupplier;
 import com.example.documentocr.client.ModelResult;
 import com.example.documentocr.client.VisionModel;
 import com.example.documentocr.config.AppProperties;
+import com.example.documentocr.dto.AnalysisResponse;
+import com.example.documentocr.dto.PageResult;
 import com.example.documentocr.exception.ApiException;
 import com.example.documentocr.exception.ClientDisconnectedException;
 import com.example.documentocr.exception.InvalidPdfException;
@@ -29,6 +33,7 @@ import com.example.documentocr.exception.ServiceBusyException;
 import com.example.documentocr.service.pdf.PdfRenderer;
 import com.example.documentocr.service.pdf.PdfSession;
 import com.example.documentocr.service.pdf.RenderedPage;
+import com.example.documentocr.store.DocumentStore;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
@@ -43,31 +48,39 @@ public class AnalysisService {
     private static final byte[] PDF_MAGIC = "%PDF".getBytes(StandardCharsets.US_ASCII);
     private final PdfRenderer pdfRenderer;
     private final VisionModel modelClient;
+    private final DocumentStore store;
+    private final String userPrompt;
     private final ExecutorService executor;
     private final ScheduledExecutorService scheduler;
     private final int maxConsecutiveFailures;
     private final long timeoutMillis;
     private final long keepAliveSeconds;
-    public AnalysisService(PdfRenderer pdfRenderer, VisionModel modelClient, @Qualifier("analysisExecutor") ExecutorService executor, @Qualifier("keepAliveScheduler") ScheduledExecutorService scheduler, AppProperties props) {
+    public AnalysisService(PdfRenderer pdfRenderer, VisionModel modelClient, DocumentStore store, @Qualifier("analysisExecutor") ExecutorService executor, @Qualifier("keepAliveScheduler") ScheduledExecutorService scheduler, AppProperties props) {
         this.pdfRenderer = pdfRenderer;
         this.modelClient = modelClient;
+        this.store = store;
+        this.userPrompt = props.model().userPrompt();
         this.executor = executor;
         this.scheduler = scheduler;
         this.maxConsecutiveFailures = props.model().maxConsecutiveFailures();
         this.timeoutMillis = Duration.ofMinutes(props.streaming().timeoutMinutes()).toMillis();
         this.keepAliveSeconds = props.streaming().keepAliveSeconds();
     }
-    public SseEmitter analyze(Path pdf, String prompt) {
+    public SseEmitter analyze(Path pdf) {
         boolean handedOver = false;
+        boolean placeholderSaved = false;
         Job job = null;
+        String documentId = UUID.randomUUID().toString();
         try {
             requirePdf(pdf);
             int pageCount = pdfRenderer.pageCount(pdf);
             if (pageCount == 0) {
                 throw new InvalidPdfException("PDF has no pages");
             }
+            store.save(new AnalysisResponse(documentId, AnalysisResponse.PROCESSING, pageCount, Instant.now(), null, List.of()));
+            placeholderSaved = true;
             SseEmitter emitter = new SseEmitter(timeoutMillis);
-            Job queued = new Job(pdf, prompt, emitter);
+            Job queued = new Job(documentId, pdf, emitter);
             job = queued;
             emitter.onCompletion(queued::cancel);
             emitter.onTimeout(queued::cancel);
@@ -84,6 +97,9 @@ public class AnalysisService {
                 if (job != null) {
                     job.cancel();
                 }
+                if (placeholderSaved) {
+                    store.discard(documentId);
+                }
                 deleteQuietly(pdf);
             }
         }
@@ -93,42 +109,61 @@ public class AnalysisService {
         try {
             if (job.isCancelled()) {
                 log.info("Client left while the request was queued, skipped");
+                store.discard(job.documentId);
                 return;
             }
-            execute(job.pdf, job.prompt, new SseSink(job.emitter), job::isCancelled);
+            execute(job.documentId, job.pdf, new SseSink(job.emitter), job::isCancelled);
         } finally {
             job.cancel();
             deleteQuietly(job.pdf);
             MDC.remove("requestId");
         }
     }
-    void execute(Path pdf, String prompt, EventSink out, BooleanSupplier cancelled) {
+    void execute(String documentId, Path pdf, EventSink out, BooleanSupplier cancelled) {
         long startedAt = System.nanoTime();
-        Summary summary = new Summary();
+        Summary summary = new Summary(documentId);
         // Pages are rendered lazily: one page is rendered, sent to the model and released before the next one is touched.
         try (PdfSession session = pdfRenderer.open(pdf)) {
             summary.pages = session.pageCount();
+            out.send("started", Map.of("documentId", documentId, "pages", summary.pages));
             for (int index = 0; index < summary.pages; index++) {
                 if (cancelled.getAsBoolean()) {
                     log.info("Client disconnected, stopped before page {}", index + 1);
+                    persist(summary, AnalysisResponse.CANCELLED);
                     return;
                 }
-                processPage(out, session, index, prompt, summary);
+                processPage(out, session, index, summary);
             }
+            store.save(summary.toResponse(AnalysisResponse.COMPLETED));
+            summary.saved = true;
             out.send("done", summary.toMap(elapsedMs(startedAt)));
             out.complete();
             log.info("Completed in {} s: {}", elapsedMs(startedAt) / 1000, summary.toMap(elapsedMs(startedAt)));
         } catch (ClientDisconnectedException e) {
             log.info("Client disconnected, stopped processing");
+            persist(summary, AnalysisResponse.CANCELLED);
         } catch (ApiException e) {
             log.warn("Request failed: {}", e.getMessage());
+            persist(summary, AnalysisResponse.FAILED);
             finishWithError(out, e.getMessage(), summary, startedAt);
         } catch (RuntimeException e) {
             log.error("Request failed unexpectedly", e);
+            persist(summary, AnalysisResponse.FAILED);
             finishWithError(out, "Unexpected error", summary, startedAt);
         }
     }
-    private void processPage(EventSink out, PdfSession session, int index, String prompt, Summary summary) {
+    private void persist(Summary summary, String status) {
+        if (summary.saved) {
+            return;
+        }
+        try {
+            store.save(summary.toResponse(status));
+            summary.saved = true;
+        } catch (RuntimeException e) {
+            log.error("Could not store extracted text of {}", summary.documentId, e);
+        }
+    }
+    private void processPage(EventSink out, PdfSession session, int index, Summary summary) {
         int number = index + 1;
         RenderedPage page = renderOrNull(out, session, index, summary);
         if (page == null) {
@@ -137,11 +172,12 @@ public class AnalysisService {
         if (page.blank()) {
             log.info("Page {} is blank, skipped", number);
             summary.skipped++;
+            summary.results.add(new PageResult(number, PageResult.BLANK, "", false, false));
             out.send("page_skipped", Map.of("page", number, "reason", "blank"));
             return;
         }
         out.send("page_start", Map.of("page", number));
-        streamPage(out, page, prompt, summary);
+        streamPage(out, page, summary);
     }
     private RenderedPage renderOrNull(EventSink out, PdfSession session, int index, Summary summary) {
         int number = index + 1;
@@ -150,28 +186,32 @@ public class AnalysisService {
         } catch (ApiException e) {
             log.warn("Page {} could not be rendered: {}", number, e.getMessage());
             summary.failed++;
+            summary.results.add(failedPage(number));
             out.send("page_error", Map.of("page", number, "error", e.getMessage()));
         } catch (RuntimeException e) {
             log.error("Page {} could not be rendered", number, e);
             summary.failed++;
+            summary.results.add(failedPage(number));
             out.send("page_error", Map.of("page", number, "error", "Page could not be rendered"));
         }
         return null;
     }
-    private void streamPage(EventSink out, RenderedPage page, String prompt, Summary summary) {
+    private void streamPage(EventSink out, RenderedPage page, Summary summary) {
         WordBuffer words = new WordBuffer(w -> out.send("token", Map.of("text", w)));
         try {
-            ModelResult result = modelClient.ask(prompt, List.of(page.png()), words::accept);
+            ModelResult result = modelClient.ask(userPrompt, List.of(page.png()), words::accept);
             words.flush();
             long tokensPerSecond = result.elapsedMs() > 0 ? result.outputTokens() * 1000L / result.elapsedMs() : 0;
             log.info("Page {} done: promptTokens={}, outputTokens={}, {} ms (~{} output tok/s overall), truncated={}, looped={}", page.number(), result.promptTokens(), result.outputTokens(), result.elapsedMs(), tokensPerSecond, result.truncated(), result.looped());
             summary.pageSucceeded(result);
+            summary.results.add(new PageResult(page.number(), PageResult.OK, result.text(), result.truncated(), result.looped()));
             out.send("page_end", Map.of("page", page.number(), "truncated", result.truncated(), "looped", result.looped()));
         } catch (ClientDisconnectedException e) {
             throw e;
         } catch (ModelUnavailableException e) {
             log.warn("Page {} failed, model unavailable, aborting: {}", page.number(), e.getMessage());
             summary.failed++;
+            summary.results.add(failedPage(page.number()));
             words.flush();
             out.send("page_error", Map.of("page", page.number(), "error", e.getMessage()));
             throw e;
@@ -186,11 +226,15 @@ public class AnalysisService {
     private void pageFailed(EventSink out, WordBuffer words, Summary summary, int number, String message) {
         summary.failed++;
         summary.consecutiveFailures++;
+        summary.results.add(failedPage(number));
         words.flush();
         out.send("page_error", Map.of("page", number, "error", message));
         if (summary.consecutiveFailures >= maxConsecutiveFailures) {
             throw new ProcessingAbortedException("Stopped after %d consecutive page failures (last error: %s)".formatted(summary.consecutiveFailures, message));
         }
+    }
+    private static PageResult failedPage(int number) {
+        return new PageResult(number, PageResult.FAILED, "", false, false);
     }
     private void finishWithError(EventSink out, String message, Summary summary, long startedAt) {
         try {
@@ -228,6 +272,10 @@ public class AnalysisService {
         }
     }
     private static final class Summary {
+        final String documentId;
+        final Instant createdAt = Instant.now();
+        final List<PageResult> results = new ArrayList<>();
+        boolean saved;
         int pages;
         int processed;
         int skipped;
@@ -237,6 +285,12 @@ public class AnalysisService {
         long promptTokens;
         long outputTokens;
         int consecutiveFailures;
+        Summary(String documentId) {
+            this.documentId = documentId;
+        }
+        AnalysisResponse toResponse(String status) {
+            return new AnalysisResponse(documentId, status, pages, createdAt, null, List.copyOf(results));
+        }
         void pageSucceeded(ModelResult result) {
             processed++;
             consecutiveFailures = 0;
@@ -251,6 +305,7 @@ public class AnalysisService {
         }
         Map<String, Object> toMap(long elapsedMs) {
             Map<String, Object> map = new LinkedHashMap<>();
+            map.put("documentId", documentId);
             map.put("pages", pages);
             map.put("processed", processed);
             map.put("skipped", skipped);
@@ -264,14 +319,14 @@ public class AnalysisService {
         }
     }
     private static final class Job {
+        final String documentId;
         final Path pdf;
-        final String prompt;
         final SseEmitter emitter;
         volatile boolean cancelled;
         volatile ScheduledFuture<?> heartbeat;
-        Job(Path pdf, String prompt, SseEmitter emitter) {
+        Job(String documentId, Path pdf, SseEmitter emitter) {
+            this.documentId = documentId;
             this.pdf = pdf;
-            this.prompt = prompt;
             this.emitter = emitter;
         }
         boolean isCancelled() {
