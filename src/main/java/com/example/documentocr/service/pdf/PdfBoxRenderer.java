@@ -3,8 +3,6 @@ package com.example.documentocr.service.pdf;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
 import javax.imageio.ImageIO;
 import com.example.documentocr.config.AppProperties;
 import com.example.documentocr.exception.InvalidPdfException;
@@ -24,40 +22,50 @@ public class PdfBoxRenderer implements PdfRenderer {
     private final int dpi;
     private final int maxImageSide;
     private final int maxPixels;
-    private final int maxPages;
     private final boolean skipBlankPages;
     private final boolean cropMargins;
     public PdfBoxRenderer(AppProperties props) {
         this.dpi = props.pdf().dpi();
         this.maxImageSide = props.pdf().maxImageSide();
         this.maxPixels = props.pdf().maxPixels();
-        this.maxPages = props.pdf().maxPages();
         this.skipBlankPages = props.pdf().skipBlankPages();
         this.cropMargins = props.pdf().cropMargins();
     }
     @Override
-    public int pageCount(byte[] pdf) {
-        try (PDDocument document = Loader.loadPDF(pdf)) {
-            return document.getNumberOfPages();
+    public PdfSession open(byte[] pdf) {
+        try {
+            return new Session(Loader.loadPDF(pdf));
         } catch (IOException e) {
             throw unreadable(e);
         }
     }
-    @Override
-    public List<RenderedPage> render(byte[] pdf) {
-        try (PDDocument document = Loader.loadPDF(pdf)) {
-            int count = Math.min(document.getNumberOfPages(), maxPages);
-            if (count == 0) {
-                throw new InvalidPdfException("PDF has no pages");
+    private final class Session implements PdfSession {
+        private final PDDocument document;
+        private final PDFRenderer renderer;
+
+        Session(PDDocument document) {
+            this.document = document;
+            this.renderer = new PDFRenderer(document);
+        }
+        @Override
+        public int pageCount() {
+            return document.getNumberOfPages();
+        }
+        @Override
+        public RenderedPage render(int index) {
+            try {
+                return renderPage(renderer, document.getPage(index), index);
+            } catch (IOException e) {
+                throw new InvalidPdfException("Page %d could not be rendered".formatted(index + 1), e);
             }
-            PDFRenderer renderer = new PDFRenderer(document);
-            List<RenderedPage> pages = new ArrayList<>(count);
-            for (int i = 0; i < count; i++) {
-                pages.add(renderPage(renderer, document.getPage(i), i));
+        }
+        @Override
+        public void close() {
+            try {
+                document.close();
+            } catch (IOException e) {
+                log.warn("Closing PDF failed: {}", e.getMessage());
             }
-            return pages;
-        } catch (IOException e) {
-            throw unreadable(e);
         }
     }
     private RenderedPage renderPage(PDFRenderer renderer, PDPage page, int index) throws IOException {
@@ -82,7 +90,6 @@ public class PdfBoxRenderer implements PdfRenderer {
         log.info("Page {} prepared: {}x{} (~{} image tokens)", number, result.getWidth(), result.getHeight(), PageImages.estimateImageTokens(result));
         return new RenderedPage(number, toPng(result), false);
     }
-
     private float scaleFor(float longestPoints) {
         float scale = dpi / 72f;
         if (longestPoints * scale > maxImageSide) {
