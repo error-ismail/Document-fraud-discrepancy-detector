@@ -3,12 +3,16 @@ package com.example.documentocr.store;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -30,6 +34,9 @@ import org.springframework.stereotype.Component;
 @Component
 public class DocumentStore {
     private static final Logger log = LoggerFactory.getLogger(DocumentStore.class);
+    private static final boolean POSIX = FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    private static final Set<PosixFilePermission> DIR_PERMISSIONS = PosixFilePermissions.fromString("rwx------");
+    private static final Set<PosixFilePermission> FILE_PERMISSIONS = PosixFilePermissions.fromString("rw-------");
     private final Path dir;
     private final Duration ttl;
     private final long cleanupMinutes;
@@ -47,9 +54,15 @@ public class DocumentStore {
     @PostConstruct
     void init() {
         try {
-            Files.createDirectories(dir);
+            if (POSIX) {
+                Files.createDirectories(dir, PosixFilePermissions.asFileAttribute(DIR_PERMISSIONS));
+                Files.setPosixFilePermissions(dir, DIR_PERMISSIONS);
+            } else {
+                Files.createDirectories(dir);
+                log.warn("Store folder permissions cannot be restricted on this file system: {}", dir);
+            }
         } catch (IOException e) {
-            throw new IllegalStateException("Cannot create text store directory " + dir, e);
+            throw new IllegalStateException("Cannot create or secure text store directory " + dir, e);
         }
         sweep();
         scheduler.scheduleWithFixedDelay(this::sweep, cleanupMinutes, cleanupMinutes, TimeUnit.MINUTES);
@@ -61,6 +74,9 @@ public class DocumentStore {
         AnalysisResponse toWrite = new AnalysisResponse(doc.documentId(), doc.status(), doc.pageCount(), doc.createdAt(), Instant.now().plus(ttl), doc.pages());
         try {
             mapper.writeValue(tmp.toFile(), toWrite);
+            if (POSIX) {
+                Files.setPosixFilePermissions(tmp, FILE_PERMISSIONS);
+            }
             try {
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException e) {

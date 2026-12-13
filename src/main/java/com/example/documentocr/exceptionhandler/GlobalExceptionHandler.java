@@ -1,7 +1,5 @@
 package com.example.documentocr.exceptionhandler;
 
-import java.util.stream.Collectors;
-
 import com.example.documentocr.exception.ApiException;
 import com.example.documentocr.exception.ServiceBusyException;
 import org.slf4j.Logger;
@@ -11,8 +9,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.ErrorResponse;
-import org.springframework.validation.BindException;
-import org.springframework.validation.FieldError;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
@@ -36,15 +32,6 @@ public class GlobalExceptionHandler {
             response.header(HttpHeaders.RETRY_AFTER, "30");
         }
         return response.body(ProblemDetail.forStatusAndDetail(ex.getStatus(), ex.getMessage()));
-    }
-    @ExceptionHandler(BindException.class)
-    public ProblemDetail handleValidation(BindException ex) {
-        String detail = ex.getFieldErrors().stream().map(FieldError::getDefaultMessage).collect(Collectors.joining("; "));
-        if (detail.isBlank()) {
-            detail = "Invalid request";
-        }
-        log.warn("Validation failed: {}", detail);
-        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, detail);
     }
     @ExceptionHandler(MissingServletRequestPartException.class)
     public ProblemDetail handleMissingPart(MissingServletRequestPartException ex) {

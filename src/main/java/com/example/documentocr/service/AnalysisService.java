@@ -122,7 +122,6 @@ public class AnalysisService {
     void execute(String documentId, Path pdf, EventSink out, BooleanSupplier cancelled) {
         long startedAt = System.nanoTime();
         Summary summary = new Summary(documentId);
-        // Pages are rendered lazily: one page is rendered, sent to the model and released before the next one is touched.
         try (PdfSession session = pdfRenderer.open(pdf)) {
             summary.pages = session.pageCount();
             out.send("started", Map.of("documentId", documentId, "pages", summary.pages));
@@ -134,11 +133,13 @@ public class AnalysisService {
                 }
                 processPage(out, session, index, summary);
             }
-            store.save(summary.toResponse(AnalysisResponse.COMPLETED));
+            String status = summary.finalStatus();
+            long tookMs = elapsedMs(startedAt);
+            store.save(summary.toResponse(status));
             summary.saved = true;
-            out.send("done", summary.toMap(elapsedMs(startedAt)));
+            out.send("done", summary.toMap(status, tookMs));
             out.complete();
-            log.info("Completed in {} s: {}", elapsedMs(startedAt) / 1000, summary.toMap(elapsedMs(startedAt)));
+            log.info("Finished as {} in {} s: {}", status, tookMs / 1000, summary.toMap(status, tookMs));
         } catch (ClientDisconnectedException e) {
             log.info("Client disconnected, stopped processing");
             persist(summary, AnalysisResponse.CANCELLED);
@@ -240,7 +241,7 @@ public class AnalysisService {
         try {
             Map<String, Object> data = new LinkedHashMap<>();
             data.put("error", message);
-            data.put("summary", summary.toMap(elapsedMs(startedAt)));
+            data.put("summary", summary.toMap(AnalysisResponse.FAILED, elapsedMs(startedAt)));
             out.send("error", data);
             out.complete();
         } catch (ClientDisconnectedException ignored) {
@@ -303,9 +304,16 @@ public class AnalysisService {
                 looped++;
             }
         }
-        Map<String, Object> toMap(long elapsedMs) {
+        String finalStatus() {
+            if (failed == 0) {
+                return AnalysisResponse.COMPLETED;
+            }
+            return processed == 0 ? AnalysisResponse.FAILED : AnalysisResponse.PARTIAL;
+        }
+        Map<String, Object> toMap(String status, long elapsedMs) {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("documentId", documentId);
+            map.put("status", status);
             map.put("pages", pages);
             map.put("processed", processed);
             map.put("skipped", skipped);
