@@ -38,14 +38,12 @@ public class AnalysisService {
     private final PdfRenderer pdfRenderer;
     private final VisionModel modelClient;
     private final ExecutorService executor;
-    private final int maxPages;
     private final int maxConsecutiveFailures;
     private final long timeoutMillis;
     public AnalysisService(PdfRenderer pdfRenderer, VisionModel modelClient, @Qualifier("analysisExecutor") ExecutorService executor, AppProperties props) {
         this.pdfRenderer = pdfRenderer;
         this.modelClient = modelClient;
         this.executor = executor;
-        this.maxPages = props.pdf().maxPages();
         this.maxConsecutiveFailures = props.model().maxConsecutiveFailures();
         this.timeoutMillis = Duration.ofMinutes(props.streaming().timeoutMinutes()).toMillis();
     }
@@ -56,9 +54,6 @@ public class AnalysisService {
             int pageCount = pdfRenderer.pageCount(pdf);
             if (pageCount == 0) {
                 throw new InvalidPdfException("PDF has no pages");
-            }
-            if (pageCount > maxPages) {
-                throw new InvalidPdfException("PDF has %d pages; the maximum allowed is %d".formatted(pageCount, maxPages));
             }
             SseEmitter emitter = new SseEmitter(timeoutMillis);
             executor.execute(() -> run(emitter, pdf, prompt));
@@ -82,19 +77,15 @@ public class AnalysisService {
             send(emitter, "done", summary.toMap(elapsedMs(startedAt)));
             emitter.complete();
             log.info("Completed in {} s: {}", elapsedMs(startedAt) / 1000, summary.toMap(elapsedMs(startedAt)));
-        }
-        catch (ClientDisconnectedException e) {
+        } catch (ClientDisconnectedException e) {
             log.info("Client disconnected, stopped processing");
-        }
-        catch (ApiException e) {
+        } catch (ApiException e) {
             log.warn("Request failed: {}", e.getMessage());
             finishWithError(emitter, e.getMessage(), summary, startedAt);
-        }
-        catch (RuntimeException e) {
+        } catch (RuntimeException e) {
             log.error("Request failed unexpectedly", e);
             finishWithError(emitter, "Unexpected error", summary, startedAt);
-        }
-        finally {
+        } finally {
             deleteQuietly(pdf);
             MDC.remove("requestId");
         }
@@ -118,13 +109,11 @@ public class AnalysisService {
         int number = index + 1;
         try {
             return session.render(index);
-        }
-        catch (ApiException e) {
+        } catch (ApiException e) {
             log.warn("Page {} could not be rendered: {}", number, e.getMessage());
             summary.failed++;
             send(emitter, "page_error", Map.of("page", number, "error", e.getMessage()));
-        }
-        catch (RuntimeException e) {
+        } catch (RuntimeException e) {
             log.error("Page {} could not be rendered", number, e);
             summary.failed++;
             send(emitter, "page_error", Map.of("page", number, "error", "Page could not be rendered"));
@@ -140,11 +129,9 @@ public class AnalysisService {
             log.info("Page {} done: promptTokens={}, outputTokens={}, {} ms (~{} output tok/s overall), truncated={}, looped={}", page.number(), result.promptTokens(), result.outputTokens(), result.elapsedMs(), tokensPerSecond, result.truncated(), result.looped());
             summary.pageSucceeded(result);
             send(emitter, "page_end", Map.of("page", page.number(), "truncated", result.truncated(), "looped", result.looped()));
-        }
-        catch (ClientDisconnectedException e) {
+        } catch (ClientDisconnectedException e) {
             throw e;
-        }
-        catch (ModelUnavailableException e) {
+        } catch (ModelUnavailableException e) {
             log.warn("Page {} failed, model unavailable, aborting: {}", page.number(), e.getMessage());
             summary.failed++;
             words.flush();
