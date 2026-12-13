@@ -16,6 +16,6 @@ public record AppProperties(
     }
     public record Streaming(@DefaultValue("30") @Positive int timeoutMinutes) {
     }
-    public record Model(@DefaultValue("600") @Positive int firstTokenTimeoutSeconds, @DefaultValue("60") @Positive int idleTimeoutSeconds) {
+    public record Model(@DefaultValue("600") @Positive int firstTokenTimeoutSeconds, @DefaultValue("60") @Positive int idleTimeoutSeconds, @DefaultValue("") String systemPrompt, @DefaultValue("true") boolean loopGuard) {
     }
 }

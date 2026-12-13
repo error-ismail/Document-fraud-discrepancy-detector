@@ -7,7 +7,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
-
 import com.example.documentocr.client.ModelResult;
 import com.example.documentocr.client.VisionModel;
 import com.example.documentocr.config.AppProperties;
@@ -88,8 +87,9 @@ public class AnalysisService {
         try {
             ModelResult result = modelClient.ask(prompt, List.of(page.png()), words::accept);
             words.flush();
-            log.info("Page {} done: promptTokens={}, outputTokens={}, truncated={}", page.number(), result.promptTokens(), result.outputTokens(), result.truncated());
-            send(emitter, "page_end", Map.of("page", page.number(), "truncated", result.truncated()));
+            long tokensPerSecond = result.elapsedMs() > 0 ? result.outputTokens() * 1000L / result.elapsedMs() : 0;
+            log.info("Page {} done: promptTokens={}, outputTokens={}, {} ms (~{} output tok/s overall), truncated={}, looped={}", page.number(), result.promptTokens(), result.outputTokens(), result.elapsedMs(), tokensPerSecond, result.truncated(), result.looped());
+            send(emitter, "page_end", Map.of("page", page.number(), "truncated", result.truncated(), "looped", result.looped()));
         } catch (ClientDisconnectedException e) {
             throw e;
         } catch (ApiException e) {
