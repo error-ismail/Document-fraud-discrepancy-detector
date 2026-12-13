@@ -10,10 +10,12 @@ import org.springframework.validation.annotation.Validated;
 @ConfigurationProperties(prefix = "app")
 public record AppProperties(
         @Valid @DefaultValue Pdf pdf,
-        @Valid @DefaultValue Streaming streaming) {
-    public record Pdf(@DefaultValue("150") @Positive int dpi, @DefaultValue("1600") @Positive int maxImageSide,
-            @DefaultValue("10") @Positive int maxPages, @DefaultValue("true") boolean skipBlankPages) {
+        @Valid @DefaultValue Streaming streaming,
+        @Valid @DefaultValue Model model) {
+    public record Pdf(@DefaultValue("150") @Positive int dpi, @DefaultValue("1600") @Positive int maxImageSide, @DefaultValue("10") @Positive int maxPages, @DefaultValue("true") boolean skipBlankPages) {
     }
     public record Streaming(@DefaultValue("30") @Positive int timeoutMinutes) {
+    }
+    public record Model(@DefaultValue("600") @Positive int firstTokenTimeoutSeconds, @DefaultValue("60") @Positive int idleTimeoutSeconds) {
     }
 }
