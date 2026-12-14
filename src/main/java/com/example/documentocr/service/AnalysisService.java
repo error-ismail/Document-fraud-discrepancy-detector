@@ -23,13 +23,18 @@ import com.example.documentocr.client.ModelResult;
 import com.example.documentocr.client.VisionModel;
 import com.example.documentocr.config.AppProperties;
 import com.example.documentocr.dto.AnalysisResponse;
+import com.example.documentocr.dto.InvoiceResponse;
 import com.example.documentocr.dto.PageResult;
+import com.example.documentocr.dto.ProformaInvoice;
 import com.example.documentocr.exception.ApiException;
 import com.example.documentocr.exception.ClientDisconnectedException;
 import com.example.documentocr.exception.InvalidPdfException;
 import com.example.documentocr.exception.ModelUnavailableException;
 import com.example.documentocr.exception.ProcessingAbortedException;
 import com.example.documentocr.exception.ServiceBusyException;
+import com.example.documentocr.service.invoice.InvoiceAssembler;
+import com.example.documentocr.service.invoice.InvoicePageExtractor;
+import com.example.documentocr.service.invoice.PageData;
 import com.example.documentocr.service.pdf.PdfRenderer;
 import com.example.documentocr.service.pdf.PdfSession;
 import com.example.documentocr.service.pdf.RenderedPage;
@@ -49,16 +54,20 @@ public class AnalysisService {
     private final PdfRenderer pdfRenderer;
     private final VisionModel modelClient;
     private final DocumentStore store;
+    private final InvoicePageExtractor extractor;
+    private final InvoiceAssembler assembler;
     private final String userPrompt;
     private final ExecutorService executor;
     private final ScheduledExecutorService scheduler;
     private final int maxConsecutiveFailures;
     private final long timeoutMillis;
     private final long keepAliveSeconds;
-    public AnalysisService(PdfRenderer pdfRenderer, VisionModel modelClient, DocumentStore store, @Qualifier("analysisExecutor") ExecutorService executor, @Qualifier("keepAliveScheduler") ScheduledExecutorService scheduler, AppProperties props) {
+    public AnalysisService(PdfRenderer pdfRenderer, VisionModel modelClient, DocumentStore store, InvoicePageExtractor extractor, InvoiceAssembler assembler, @Qualifier("analysisExecutor") ExecutorService executor, @Qualifier("keepAliveScheduler") ScheduledExecutorService scheduler, AppProperties props) {
         this.pdfRenderer = pdfRenderer;
         this.modelClient = modelClient;
         this.store = store;
+        this.extractor = extractor;
+        this.assembler = assembler;
         this.userPrompt = props.model().userPrompt();
         this.executor = executor;
         this.scheduler = scheduler;
@@ -134,9 +143,13 @@ public class AnalysisService {
                 processPage(out, session, index, summary);
             }
             String status = summary.finalStatus();
-            long tookMs = elapsedMs(startedAt);
             store.save(summary.toResponse(status));
             summary.saved = true;
+            if (!AnalysisResponse.FAILED.equals(status)) {
+                List<ProformaInvoice> invoices = extractInvoices(out, summary, cancelled);
+                out.send("result", new InvoiceResponse(invoices));
+            }
+            long tookMs = elapsedMs(startedAt);
             out.send("done", summary.toMap(status, tookMs));
             out.complete();
             log.info("Finished as {} in {} s: {}", status, tookMs / 1000, summary.toMap(status, tookMs));
@@ -179,6 +192,51 @@ public class AnalysisService {
         }
         out.send("page_start", Map.of("page", number));
         streamPage(out, page, summary);
+    }
+    /** Stored page text -> structured per page -> grouped into invoices. */
+    private List<ProformaInvoice> extractInvoices(EventSink out, Summary summary, BooleanSupplier cancelled) {
+        List<PageResult> readable = summary.results.stream().filter(r -> PageResult.OK.equals(r.status()) && r.text() != null && !r.text().isBlank()).toList();
+        if (readable.isEmpty()) {
+            return List.of();
+        }
+        out.send("extract_start", Map.of("pages", readable.size()));
+        List<PageData> pages = new ArrayList<>();
+        int extracted = 0;
+        for (PageResult r : summary.results) {
+            if (PageResult.FAILED.equals(r.status())) {
+                pages.add(PageData.failed(r.page(), "text of this page could not be read"));
+                continue;
+            }
+            if (!readable.contains(r)) {
+                continue;
+            }
+            if (cancelled.getAsBoolean()) {
+                throw new ClientDisconnectedException();
+            }
+            List<String> notes = new ArrayList<>();
+            if (r.looped()) {
+                notes.add("page %d: OCR output started repeating and was stopped; content may be incomplete".formatted(r.page()));
+            } else if (r.truncated()) {
+                notes.add("page %d: OCR output hit the length limit; later text may be missing".formatted(r.page()));
+            }
+            try {
+                PageData data = extractor.extract(r.page(), r.text(), notes);
+                pages.add(data);
+                extracted++;
+                out.send("extract_page", Map.of("page", r.page(), "items", data.items().size()));
+            } catch (ClientDisconnectedException | ModelUnavailableException e) {
+                throw e;
+            } catch (RuntimeException e) {
+                String reason = e instanceof ApiException ? e.getMessage() : "unexpected error";
+                log.warn("Page {} could not be structured: {}", r.page(), reason);
+                pages.add(PageData.failed(r.page(), reason));
+                out.send("extract_error", Map.of("page", r.page(), "error", reason));
+            }
+        }
+        if (extracted == 0) {
+            throw new ProcessingAbortedException("Invoice extraction failed for every page");
+        }
+        return assembler.assemble(pages);
     }
     private RenderedPage renderOrNull(EventSink out, PdfSession session, int index, Summary summary) {
         int number = index + 1;
